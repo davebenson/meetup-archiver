@@ -1,0 +1,22 @@
+query($albumId: ID!, $photoInput: AlbumPhotosInput) {
+    photoAlbum(albumId: $albumId) {
+        id
+        title
+        photoCount
+        albumPhotos(input: $photoInput) {
+            totalCount
+            edges {
+                node {
+                    id
+                    url
+                    caption
+                    orderId
+                }
+            }
+            pageInfo {
+                hasNextPage
+                endCursor
+            }
+        }
+    }
+}

@@ -1,11 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const sleepMillis = parseInt(process.env.SLEEP_MILLIS ?? 5000);
+const sleepMillis = parseInt(process.env.SLEEP_MILLIS ?? 500);
 const verbose = process.env.VERBOSE === '1';
 
 function sleepAsync(millis) {
@@ -52,9 +54,14 @@ function generateEventHTML(eventData) {
     };
 
     const photoGallery = eventData.photos.map(photo => {
-        // Legacy API uses 'source', new API uses 'highResUrl', 'standardUrl', 'baseUrl'
-        const photoUrl = photo.source || photo.highResUrl || photo.standardUrl || photo.baseUrl;
-        const filename = `photo-${photo.id}${path.extname(photoUrl) || '.jpg'}`;
+        const photoUrl = photo.source || photo.highResUrl || photo.standardUrl || photo.baseUrl || photo.url;
+        let ext = '.jpg';
+        try {
+            ext = path.extname(new URL(photoUrl).pathname) || '.jpg';
+        } catch (e) {
+            ext = path.extname(photoUrl) || '.jpg';
+        }
+        const filename = `photo-${photo.id}${ext}`;
         return `
             <div class="photo-item">
                 <a href="photos/${filename}" target="_blank">
@@ -378,13 +385,12 @@ function generateEventHTML(eventData) {
 </html>`;
 }
 
-async function queryMeetup(query, variables, legacy = false) {
-    const endpoint = legacy ? 'https://api.meetup.com/gql' : 'https://api.meetup.com/gql-ext';
-    
+async function queryMeetup(query, variables, endpoint = 'https://api.meetup.com/gql-ext') {
     const response = await fetch(endpoint, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
+            'User-Agent': 'Mozilla/5.0'
         },
         body: JSON.stringify({
             query,
@@ -402,46 +408,61 @@ async function queryMeetup(query, variables, legacy = false) {
     return resp;
 }
 
-async function fetchPhotosFromLegacyAPI(eventId) {
+async function fetchAlbumPhotos(albumId) {
+    if (!albumId) return [];
     try {
         const photosQuery = fs.readFileSync(path.join(__dirname, 'photos.graphql'), 'utf8');
-        if (verbose)
-            console.log(`Fetching photos from legacy API for event ID: ${eventId}`);
-        const response = await queryMeetup(photosQuery, { eventId }, true);
-        await sleepAsync(sleepMillis);
-        
-        if (!response.data || !response.data.event || !response.data.event.photoAlbum) {
-            console.log('No photos found in legacy API response');
-            return [];
+        const photos = [];
+        let cursor = null;
+        for (;;) {
+            const variables = {
+                albumId: String(albumId),
+                photoInput: {
+                    first: 100,
+                    ...(cursor ? { after: cursor } : {})
+                }
+            };
+            if (verbose)
+                console.log(`Fetching photos for album ID: ${albumId}${cursor ? ` (after ${cursor})` : ''}`);
+            const response = await queryMeetup(photosQuery, variables, 'https://api.meetup.com/gql2');
+            await sleepAsync(sleepMillis);
+            
+            const album = response.data?.photoAlbum;
+            if (!album || !album.albumPhotos || !album.albumPhotos.edges) {
+                break;
+            }
+            
+            for (const edge of album.albumPhotos.edges) {
+                if (edge.node) {
+                    photos.push(edge.node);
+                }
+            }
+            
+            if (!album.albumPhotos.pageInfo?.hasNextPage) {
+                break;
+            }
+            cursor = album.albumPhotos.pageInfo.endCursor;
         }
-        
-        return response.data.event.photoAlbum.photoSample || [];
+        return photos;
     } catch (error) {
-        console.error('Error fetching photos from legacy API:', error.message);
+        console.error(`Error fetching photos for album ${albumId}:`, error.message);
         return [];
     }
 }
 
 async function downloadFile(url, filepath) {
-    if (fs.existsSync(filepath)) {
+    if (fs.existsSync(filepath) && fs.statSync(filepath).size > 0) {
 	if (verbose)
 	     console.log(`skipping download of ${url} to ${filepath}`);
 	return;
     }
     await sleepAsync(sleepMillis);
-    return new Promise((resolve, reject) => {
-        const file = fs.createWriteStream(filepath);
-        https.get(url, (response) => {
-            response.pipe(file);
-            file.on('finish', () => {
-                file.close();
-                resolve();
-            });
-        }).on('error', (err) => {
-            fs.unlink(filepath, () => {});
-            reject(err);
-        });
-    });
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+    }
+    const fileStream = fs.createWriteStream(filepath);
+    await pipeline(Readable.fromWeb(response.body), fileStream);
 }
 
 async function downloadMeetupEventData(eventId, baseDir) {
@@ -509,8 +530,8 @@ async function downloadMeetupEventData(eventId, baseDir) {
 
         const event = response.data.event;
         
-        // Fetch photos from legacy API
-        const legacyPhotos = await fetchPhotosFromLegacyAPI(eventId);
+        // Fetch photos from album API
+        const albumPhotos = event.photoAlbum?.id ? await fetchAlbumPhotos(event.photoAlbum.id) : [];
         
         const dirName = formatEventDirectoryName(event.dateTime, event.title);
         const outputDir = path.join(baseDir, dirName);
@@ -535,8 +556,8 @@ async function downloadMeetupEventData(eventId, baseDir) {
                 guests: edge.node.guestsCount,
                 member: edge.node.member
             })) || [],
-            photoCount: event.photoAlbum?.photoCount || 0,
-            photos: legacyPhotos // Use photos from legacy API
+            photoCount: event.photoAlbum?.photoCount || albumPhotos.length,
+            photos: albumPhotos
         };
 
         fs.writeFileSync(
@@ -563,10 +584,14 @@ async function downloadMeetupEventData(eventId, baseDir) {
 	    if (!verbose)
 		process.stdout.write(`\rimage ${seq} of ${eventData.photos.length}`);
 	    try {
-		// Legacy API uses 'source', new API uses 'highResUrl', 'standardUrl', 'baseUrl'
-		const photoUrl = photo.source || photo.highResUrl || photo.standardUrl || photo.baseUrl;
+		const photoUrl = photo.source || photo.highResUrl || photo.standardUrl || photo.baseUrl || photo.url;
 		if (photoUrl) {
-		    const photoExtension = path.extname(photoUrl) || '.jpg';
+		    let photoExtension = '.jpg';
+		    try {
+		        photoExtension = path.extname(new URL(photoUrl).pathname) || '.jpg';
+		    } catch (e) {
+		        photoExtension = path.extname(photoUrl) || '.jpg';
+		    }
 		    const photoFilename = `photo-${photo.id}${photoExtension}`;
 		    const photoPath = path.join(photosDir, photoFilename);
 		    
@@ -639,7 +664,9 @@ async function downloadMeetupGroupData(groupId) {
         console.log(`Fetching event data for group ID: ${groupId}`);
         const response = await queryMeetup(query, { groupId });
         await sleepAsync(sleepMillis);
-        console.log(JSON.stringify(response, null, 2));
+        if (verbose) {
+            console.log(JSON.stringify(response, null, 2));
+        }
 	const group = response.data.groupByUrlname;
 	for (const {node} of group.events.edges) {
 		  eventIds.push(node.id);
@@ -659,10 +686,23 @@ async function downloadMeetupGroupData(groupId) {
    // scan all groupId/*/ID files to find completed events
    // to skip.
    const ids_completed = {};
-   for (let dir in readdir(groupId)) {
+   for (const dir of fs.readdirSync(groupId)) {
+      const dirPath = path.join(groupId, dir);
+      if (!fs.statSync(dirPath).isDirectory()) continue;
       try {
-          const id = fs.readFileSync(path.join(groupId, dir, 'ID'), 'utf-8').strip();
-	  ids_completed[id] = true;
+          const idPath = path.join(dirPath, 'ID');
+          const dataPath = path.join(dirPath, 'event-data.json');
+          const photosPath = path.join(dirPath, 'photos');
+          if (fs.existsSync(idPath) && fs.existsSync(dataPath)) {
+              const id = fs.readFileSync(idPath, 'utf-8').trim();
+              const eventData = JSON.parse(fs.readFileSync(dataPath, 'utf-8'));
+              const photoCount = eventData.photoCount || 0;
+              const downloadedPhotos = fs.existsSync(photosPath) ? fs.readdirSync(photosPath).length : 0;
+              const expectedPhotos = eventData.photos?.length ?? photoCount;
+              if (photoCount === 0 || (expectedPhotos > 0 && downloadedPhotos >= expectedPhotos)) {
+                  ids_completed[id] = true;
+              }
+          }
       } catch (err) {
       }
    }
